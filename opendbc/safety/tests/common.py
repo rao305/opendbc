@@ -12,6 +12,7 @@ from collections.abc import Callable
 from opendbc.can import CANPacker
 from opendbc.can.dbc import SignalType
 from opendbc.can.packer import set_value
+from opendbc.car.structs import CarParams
 from opendbc.safety import ALTERNATIVE_EXPERIENCE, DLC_TO_LEN
 from opendbc.safety.tests.libsafety import libsafety_py
 from opendbc.car.lateral import MAX_LATERAL_ACCEL, MAX_LATERAL_JERK
@@ -1081,6 +1082,55 @@ class SafetyTest(SafetyTestBase):
       for addr in self.SCANNED_ADDRS:
         if (addr, bus) not in tx_msgs:
           self.assertFalse(self._tx(make_msg(bus, addr, 8)), f"allowed TX {addr=} {bus=}")
+
+  def test_tx_msg_blocked_at_wrong_length(self):
+    if self.SAFETY_MODEL in (CarParams.SafetyModel.allOutput, CarParams.SafetyModel.elm327):
+      self.skipTest("safety model bypasses the TX whitelist")
+
+    missing_dbc_lengths = {
+      (CarParams.SafetyModel.body, 0x1): 8,  # body CAN flasher
+      # GM object bus
+      (CarParams.SafetyModel.gm, 0xA1): 7, (CarParams.SafetyModel.gm, 0x306): 8,
+      (CarParams.SafetyModel.gm, 0x308): 7, (CarParams.SafetyModel.gm, 0x310): 2,
+      (CarParams.SafetyModel.hondaNidec, 0x194): 4,  # Honda Nidec steering
+      # UDS tester present
+      (CarParams.SafetyModel.hondaBosch, 0x18DAB0F1): 8,
+      (CarParams.SafetyModel.hyundaiCanfd, 0x730): 8, (CarParams.SafetyModel.hyundai, 0x7D0): 8,
+      # Toyota powertrain/DSU
+      (CarParams.SafetyModel.toyota, 0x191): 8, (CarParams.SafetyModel.toyota, 0x1D2): 8,
+      (CarParams.SafetyModel.toyota, 0x2E7): 8, (CarParams.SafetyModel.toyota, 0x33E): 7,
+      (CarParams.SafetyModel.toyota, 0x366): 7, (CarParams.SafetyModel.toyota, 0x4CB): 8,
+      # Toyota DSU/radar
+      (CarParams.SafetyModel.toyota, 0x128): 6, (CarParams.SafetyModel.toyota, 0x141): 4,
+      (CarParams.SafetyModel.toyota, 0x160): 8, (CarParams.SafetyModel.toyota, 0x470): 4,
+      (CarParams.SafetyModel.toyota, 0x750): 8,
+      # Nissan cruise messages missing from one DBC variant
+      (CarParams.SafetyModel.nissan, 0x20B): 6, (CarParams.SafetyModel.nissan, 0x280): 8,
+    }
+    multiple_lengths = {
+      # comma_body defines 6 bytes, but CAN flashing also uses 8
+      ("comma_body", 0x250): {6, 8},
+      # Non-radarless, non-CAN-FD Bosch supports both LKAS HUD lengths
+      ("honda_civic_hatchback_ex_2017_can_generated", 0x33D): {5, 8},
+    }
+
+    for addr, bus in self.TX_MSGS:
+      with self.subTest(addr=hex(addr), bus=bus):
+        dbc_msg = self.packer.dbc.addr_to_msg.get(addr)
+        if dbc_msg is None:
+          if (self.SAFETY_MODEL, addr) not in missing_dbc_lengths:
+            self.fail(f"TX address {addr:#x} missing from {self.DBC} with no explicit length")
+          expected_lengths = {missing_dbc_lengths[self.SAFETY_MODEL, addr]}
+          payloads = [b""]
+        else:
+          expected_lengths = multiple_lengths.get((self.DBC, addr), {dbc_msg.size})
+          payloads = [b"", bytes(self.packer.pack(addr, dict.fromkeys(dbc_msg.sigs, 0)))]
+
+        for length in set(DLC_TO_LEN) - expected_lengths:
+          for payload, controls_allowed in itertools.product(payloads, (False, True)):
+            payload = payload[:length].ljust(length, b"\0")
+            self.safety.set_controls_allowed(controls_allowed)
+            self.assertFalse(self._tx(make_msg(bus, addr, dat=payload)), f"allowed TX at invalid {length=} {controls_allowed=}")
 
   def test_default_controls_not_allowed(self):
     self.assertFalse(self.safety.get_controls_allowed())
