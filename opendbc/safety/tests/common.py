@@ -15,6 +15,7 @@ from opendbc.can.packer import set_value
 from opendbc.safety import ALTERNATIVE_EXPERIENCE, DLC_TO_LEN
 from opendbc.safety.tests.libsafety import libsafety_py
 from opendbc.car.lateral import MAX_LATERAL_ACCEL, MAX_LATERAL_JERK
+from opendbc.car.structs import CarParams
 
 MAX_WRONG_COUNTERS = 5
 MAX_SAMPLE_VALS = 6
@@ -1081,6 +1082,24 @@ class SafetyTest(SafetyTestBase):
       for addr in self.SCANNED_ADDRS:
         if (addr, bus) not in tx_msgs:
           self.assertFalse(self._tx(make_msg(bus, addr, 8)), f"allowed TX {addr=} {bus=}")
+
+  def test_tx_msg_lengths(self):
+    # the TX whitelist matches addr, bus, and length, but the tests above only send
+    # 8-byte messages. send every valid CAN length and check each addr is not allowed
+    # at all of them, which would mean the whitelist ignores length
+    if self.SAFETY_MODEL in (CarParams.SafetyModel.allOutput, CarParams.SafetyModel.elm327):
+      self.skipTest("allows every msg regardless of length")
+
+    valid_lengths = sorted(set(DLC_TO_LEN))
+    for addr, bus in set(map(tuple, self.TX_MSGS)):
+      allowed_lengths = set()
+      for controls_allowed in (False, True):
+        self.safety.set_controls_allowed(controls_allowed)
+        for length in valid_lengths:
+          if self._tx(make_msg(bus, addr, length)):
+            allowed_lengths.add(length)
+      # an addr may be allowed at several lengths (body 0x250 at 6 and 8), but never all of them
+      self.assertLess(len(allowed_lengths), len(valid_lengths), f"{addr=:#x} {bus=} allowed at every length")
 
   def test_default_controls_not_allowed(self):
     self.assertFalse(self.safety.get_controls_allowed())
